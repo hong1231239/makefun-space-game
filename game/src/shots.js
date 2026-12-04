@@ -1,19 +1,30 @@
-// The screenshot scenes behind ?shot=start|play|discover|end. Each one plays the real
-// rules forward from a fresh world for a fixed stretch, steered by a simple autopilot
-// (fly to the nearest unsurveyed site, refuel and repair at home when low, hold still
-// while a scan runs), so the frame is what a real game looks like and the same seed
-// always gives the same frame.
+// Kestrel Reach — screenshot scenes.
+//
+// ?shot=start|play|discover|end (with &seed=N) stages one scene instead of
+// running the game loop, so the four hand-in screenshots are repeatable.
+// Each scene drives the same autopilot the stress test uses (perfect knowledge,
+// nearest unsurveyed site, home for repairs, nearest refuel point when low),
+// so the staged states are states a real run can reach.
+//
+//   start    — the title screen over a fresh sector.
+//   play     — mid-expedition, five sites charted, ship near the Aurora Veil.
+//   discover — the ship holding a survey on the Aurora Veil at about half done.
+//   end      — a full autopilot expedition, played out to the end.
+//
+// stageShot returns { screen, best }: the screen the renderer should paint and
+// the best score to show. The caller paints the scene twice and sets
+// window.__shotReady, so the screenshot catches a settled frame.
 
 import { DEPOTS, HOME, STEP } from './config.js';
-import { EVENT_OVER } from './world.js';
 import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
 
-const START_SECONDS = 6;
-const PLAY_SECONDS = 42;
-const DISCOVER_LIMIT_SECONDS = 240;
-const END_LIMIT_SECONDS = 420;
+/** The longest a staged run may play: the 360 s expedition plus slack. */
+const MAX_STEPS = Math.floor(400 / STEP);
 
-/** The nearest place to refuel (home base or a depot) from the ship's position. */
+/** The richest site, and the one the discover scene is built around. */
+const VEIL_NAME = 'Aurora Veil';
+
+/** Nearest place that sells fuel: home base, or the closer depot. */
 function nearestRefuel(world) {
   const ship = world.state.ship;
   let best = HOME;
@@ -28,77 +39,83 @@ function nearestRefuel(world) {
   return best;
 }
 
-/** Pick where the autopilot wants to go next, or null to hold still. */
+/**
+ * Where the autopilot wants to go next: home when the hull is hurting and
+ * there are credits to pay for repairs, the nearest refuel point when fuel is
+ * low, otherwise the nearest site still uncharted (home once all ten are done).
+ */
 function pickTarget(world) {
   const state = world.state;
   if (state.over) return null;
-  // Hurt: only Meridian Station repairs hull, so head home.
   if (state.hull < 35 && state.credits > 0) return HOME;
-  // Low on fuel: head for the nearest refuel point.
   if (state.fuel < 35 && state.credits > 0) return nearestRefuel(world);
   let nearest = null;
   let nearestD = Infinity;
   for (const site of state.sites) {
     if (site.surveyed) continue;
-    const dx = site.x - state.ship.x;
-    const dy = site.y - state.ship.y;
-    const d = Math.sqrt(dx * dx + dy * dy);
+    const d = Math.hypot(site.x - state.ship.x, site.y - state.ship.y);
     if (d < nearestD) {
       nearestD = d;
       nearest = site;
     }
   }
-  if (!nearest) return HOME;
-  return nearest;
+  return nearest || HOME;
 }
 
-/** One autopilot decision: a thrust vector for this step. */
-function autopilot(world) {
+/**
+ * One autopilot step: sit still while docked and still buying fuel or repairs,
+ * otherwise steer toward the target the picker (or an override) names.
+ */
+function autopilotStep(world, override) {
   const state = world.state;
-  if (state.over) return { tx: 0, ty: 0 };
-  // Docked and still topping up: wait.
+  let thrust = { tx: 0, ty: 0 };
   if (state.docked && (state.fuel < 85 || (state.docked === 'home' && state.hull < 85)) && state.credits > 0) {
-    return { tx: 0, ty: 0 };
+    thrust = { tx: 0, ty: 0 };
+  } else {
+    const target = override ? override(world) : pickTarget(world);
+    if (target) {
+      const steer = world.steerTo(target.x, target.y);
+      thrust = { tx: steer.tx, ty: steer.ty };
+    }
   }
-  const target = pickTarget(world);
-  if (!target) return { tx: 0, ty: 0 };
-  const steer = world.steerTo(target.x, target.y);
-  return { tx: steer.tx, ty: steer.ty };
+  world.step(STEP, thrust, false);
 }
 
-function runFor(world, seconds, stopWhen) {
-  const steps = Math.floor(seconds / STEP);
-  for (let i = 0; i < steps; i += 1) {
-    const thrust = autopilot(world);
-    const events = world.step(STEP, thrust, false);
-    if (events & EVENT_OVER) break;
-    if (stopWhen && stopWhen(world.state)) break;
+/** Step the autopilot until `stop` is true, the run ends, or time runs out. */
+function runUntil(world, stop, override) {
+  for (let i = 0; i < MAX_STEPS; i += 1) {
+    if (world.state.over) break;
+    if (stop(world.state)) break;
+    autopilotStep(world, override);
   }
 }
 
 /**
- * Set `world` to the named scene (start, play, discover or end; any other name is
- * start) and return the screen to draw over it and the best score to show.
+ * Stage one named scene on the given world and report the screen to paint.
+ * Unknown names fall back to the title scene.
  */
 export function stageShot(name, world) {
-  world.reset();
-  if (name !== 'play' && name !== 'discover' && name !== 'end') {
-    for (let i = 0; i < START_SECONDS / STEP; i += 1) world.step(STEP, { tx: 0, ty: 0 }, true);
-    return { screen: SCREEN_TITLE, best: 0 };
-  }
   if (name === 'play') {
-    runFor(world, PLAY_SECONDS);
-    return { screen: SCREEN_PLAY, best: world.state.score };
+    runUntil(world, (state) => state.surveyed >= 5);
+    // Fly on for a moment after the fifth survey: the scan ring has cleared
+    // and the ship is already under way to the next site when the shot lands.
+    for (let i = 0; i < 90 && !world.state.over; i += 1) autopilotStep(world);
+    return { screen: SCREEN_PLAY, best: 0 };
   }
   if (name === 'discover') {
-    // Stop mid-scan at a big prize (the Ruin or the Veil), progress past halfway.
-    runFor(world, DISCOVER_LIMIT_SECONDS, (state) => {
-      const site = state.scanning;
-      return !!site && site.value >= 400 && site.progress / site.survey > 0.55;
-    });
-    return { screen: SCREEN_PLAY, best: world.state.score };
+    const veil = world.state.sites.find((site) => site.name === VEIL_NAME);
+    // Chart four sites first, then fly straight for the Veil and hold the
+    // survey until it is just past half done.
+    runUntil(
+      world,
+      (state) => state.scanning === veil && veil.progress >= veil.survey * 0.55,
+      (w) => (w.state.surveyed < 4 ? pickTarget(w) : veil),
+    );
+    return { screen: SCREEN_PLAY, best: 0 };
   }
-  runFor(world, END_LIMIT_SECONDS);
-  const over = world.state.over;
-  return { screen: over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
+  if (name === 'end') {
+    runUntil(world, () => false);
+    return { screen: SCREEN_OVER, best: world.state.score };
+  }
+  return { screen: SCREEN_TITLE, best: 0 };
 }

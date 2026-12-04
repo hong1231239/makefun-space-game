@@ -1,13 +1,18 @@
-// Drawing only: the world's state and the current screen in, pixels out. The camera
-// follows the ship through the 2560x1440 sector and shows a 1280x720 window of it,
-// scaled to fit the browser window. Flat vector art, canvas text for the HUD, the
-// discovery log and the minimap. Text that holds a number is rebuilt only when the
-// number changes, so a frame allocates nothing.
+// Kestrel Reach — everything the player sees, drawn on one 1280x720 canvas.
+//
+// The sector is 2560x1440; the camera shows a 1280x720 window centred on the
+// ship and clamped to the sector edges, the same window the input handler maps
+// clicks through. Drawing is in two layers: the world (nebulae, stars, the
+// radiation zone, stations, sites, rocks, the ship) translated by the camera,
+// then screen-space chrome (HUD, ship log, sector map, and the title / paused /
+// game-over panels) on top.
+//
+// Screens: title, play, paused, over. The HUD shows on play, paused and over;
+// the title screen paints only the world behind its panel.
 
 import {
-  DEPOTS, FUEL, HOME, HULL, PALETTE, RADIATION, VIEW, WORLD,
+  DEPOTS, FONT, FUEL, HULL, HOME, PALETTE, RADIATION, SHIP, SURVEY, VIEW, WORLD,
 } from './config.js';
-import { FONT } from './config.js';
 import { rankFor } from './world.js';
 
 export const SCREEN_TITLE = 'title';
@@ -15,525 +20,589 @@ export const SCREEN_PLAY = 'play';
 export const SCREEN_PAUSED = 'paused';
 export const SCREEN_OVER = 'over';
 
-const MINIMAP = { width: 208, height: 117, x: VIEW.width - 224, y: VIEW.height - 133 };
-const LOG_LINES = 6;
+/** The HUD bars at the top left. */
+const BAR_X = 16;
+const BAR_WIDTH = 230;
+const BAR_HEIGHT = 20;
 
-function hashString(text) {
-  let h = 2166136261;
-  for (let i = 0; i < text.length; i += 1) {
-    h ^= text.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return h >>> 0;
+/** The ship log and the sector map at the bottom. */
+const LOG_X = 16;
+const LOG_Y = 576;
+const LOG_WIDTH = 440;
+const LOG_HEIGHT = 128;
+const MAP_WIDTH = 200;
+const MAP_HEIGHT = 112;
+
+const TWO_PI = Math.PI * 2;
+
+function clamp(value, low, high) {
+  return value < low ? low : value > high ? high : value;
 }
 
-function cachedLabel(prefix) {
-  let value = -1;
-  let text = '';
-  return function label(next) {
-    if (next !== value) {
-      value = next;
-      text = prefix + next;
-    }
-    return text;
-  };
+/** mm:ss for the expedition clock, never below 0:00. */
+function formatTime(seconds) {
+  const total = Math.max(0, Math.ceil(seconds));
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
 }
 
 export function createRenderer(canvas) {
-  const context = canvas.getContext('2d');
-  const view = { scale: 1, x: 0, y: 0 };
-  const camera = { x: 0, y: 0 };
-  const creditsLabel = cachedLabel('◈ ');
-  const sitesLabel = cachedLabel('Sites ');
-  const scoreLabel = cachedLabel('Score ');
-  const bestLabel = cachedLabel('Best ');
+  const ctx = canvas.getContext('2d');
 
-  function resize() {
-    const ratio = window.devicePixelRatio || 1;
-    const width = Math.round(window.innerWidth * ratio);
-    const height = Math.round(window.innerHeight * ratio);
-    canvas.width = width;
-    canvas.height = height;
-    view.scale = Math.min(width / VIEW.width, height / VIEW.height);
-    view.x = (width - VIEW.width * view.scale) / 2;
-    view.y = (height - VIEW.height * view.scale) / 2;
+  /** One line of text, with font, colour, alignment and weight in one place. */
+  function label(text, x, y, size, color, align, weight) {
+    ctx.font = `${weight || 400} ${size}px ${FONT}`;
+    ctx.fillStyle = color;
+    ctx.textAlign = align || 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, x, y);
   }
 
-  const fonts = new Map();
-  function text(value, x, y, size, color, align, baseline) {
-    if (!fonts.has(size)) fonts.set(size, `${size}px ${FONT}`);
-    context.font = fonts.get(size);
-    context.fillStyle = color;
-    context.textAlign = align || 'left';
-    context.textBaseline = baseline || 'alphabetic';
-    context.fillText(value, x, y);
+  /** A translucent panel with a faint cyan edge, for HUD blocks and screens. */
+  function panel(x, y, w, h) {
+    ctx.fillStyle = PALETTE.panel;
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeStyle = PALETTE.panelEdge;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
   }
 
-  function bar(x, y, width, height, frac, color, label) {
-    context.fillStyle = PALETTE.barBack;
-    context.fillRect(x, y, width, height);
-    context.fillStyle = color;
-    context.fillRect(x, y, Math.max(0, Math.min(1, frac)) * width, height);
-    context.strokeStyle = 'rgba(255,255,255,0.25)';
-    context.strokeRect(x + 0.5, y + 0.5, width, height);
-    text(label, x + 6, y + height / 2 + 1, 12, PALETTE.text, 'left', 'middle');
+  /** A labelled resource bar: dark track, coloured fill, value written inside. */
+  function bar(x, y, fraction, fill, text) {
+    ctx.fillStyle = PALETTE.barBack;
+    ctx.fillRect(x, y, BAR_WIDTH, BAR_HEIGHT);
+    ctx.fillStyle = fill;
+    ctx.fillRect(x + 2, y + 2, Math.max(0, (BAR_WIDTH - 4) * clamp(fraction, 0, 1)), BAR_HEIGHT - 4);
+    ctx.strokeStyle = 'rgba(232, 236, 241, 0.35)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x + 0.5, y + 0.5, BAR_WIDTH - 1, BAR_HEIGHT - 1);
+    label(text, x + 8, y + BAR_HEIGHT / 2, 13, PALETTE.text, 'left', 700);
+  }
+
+  /** Shorten a log line with an ellipsis until it fits the log panel. */
+  function truncate(text, maxWidth) {
+    if (ctx.measureText(text).width <= maxWidth) return text;
+    let cut = text.length;
+    while (cut > 1 && ctx.measureText(`${text.slice(0, cut)}…`).width > maxWidth) cut -= 1;
+    return `${text.slice(0, cut)}…`;
+  }
+
+  // --- world layer -----------------------------------------------------------
+
+  function drawNebulae(state) {
+    for (const nebula of state.nebulae) {
+      const gradient = ctx.createRadialGradient(
+        nebula.x, nebula.y, 0, nebula.x, nebula.y, nebula.radius,
+      );
+      gradient.addColorStop(0, `rgba(${nebula.color}, 0.22)`);
+      gradient.addColorStop(1, `rgba(${nebula.color}, 0)`);
+      ctx.fillStyle = gradient;
+      ctx.fillRect(nebula.x - nebula.radius, nebula.y - nebula.radius, nebula.radius * 2, nebula.radius * 2);
+    }
   }
 
   function drawStars(state) {
     for (const star of state.stars) {
-      const px = (star.x - camera.x * (0.3 + star.layer * 0.35)) % VIEW.width;
-      const py = (star.y - camera.y * (0.3 + star.layer * 0.35)) % VIEW.height;
-      const x = px < 0 ? px + VIEW.width : px;
-      const y = py < 0 ? py + VIEW.height : py;
-      const twinkle = 0.55 + 0.45 * Math.sin(state.elapsed * 1.5 + star.tw);
-      context.globalAlpha = twinkle * (0.35 + star.layer * 0.3);
-      context.fillStyle = star.layer === 2 ? '#cfe8ff' : '#ffffff';
-      context.fillRect(x, y, star.size, star.size);
-    }
-    context.globalAlpha = 1;
-  }
-
-  function drawNebulae(state) {
-    for (const neb of state.nebulae) {
-      const x = neb.x - camera.x;
-      const y = neb.y - camera.y;
-      const grad = context.createRadialGradient(x, y, 0, x, y, neb.radius);
-      grad.addColorStop(0, `rgba(${neb.color}, 0.20)`);
-      grad.addColorStop(1, `rgba(${neb.color}, 0)`);
-      context.fillStyle = grad;
-      context.fillRect(x - neb.radius, y - neb.radius, neb.radius * 2, neb.radius * 2);
+      const twinkle = 0.65 + 0.35 * Math.sin(state.elapsed * 1.6 + star.tw);
+      const alpha = (0.35 + 0.25 * star.layer) * twinkle;
+      ctx.fillStyle = `rgba(223, 230, 242, ${alpha.toFixed(3)})`;
+      ctx.fillRect(star.x, star.y, star.size, star.size);
     }
   }
 
-  function drawSiteBody(site, state) {
-    const x = site.x - camera.x;
-    const y = site.y - camera.y;
-    if (x < -160 || x > VIEW.width + 160 || y < -160 || y > VIEW.height + 160) return;
-    const r = site.radius;
-    if (site.kind === 'planet' || site.kind === 'moon') {
-      const grad = context.createRadialGradient(x - r * 0.35, y - r * 0.35, r * 0.1, x, y, r);
-      grad.addColorStop(0, site.color);
-      grad.addColorStop(0.75, site.color);
-      grad.addColorStop(1, site.dark);
-      context.fillStyle = grad;
-      context.beginPath();
-      context.arc(x, y, r, 0, Math.PI * 2);
-      context.fill();
-      // Surface blotches, placed deterministically from the site's name.
-      let seed = hashString(site.name);
-      const next = () => {
-        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-        return seed / 4294967296;
-      };
-      context.fillStyle = site.dark;
-      for (let i = 0; i < 5; i += 1) {
-        const bx = x + (next() - 0.5) * r * 1.2;
-        const by = y + (next() - 0.5) * r * 1.2;
-        context.globalAlpha = 0.35;
-        context.beginPath();
-        context.arc(bx, by, r * (0.12 + next() * 0.16), 0, Math.PI * 2);
-        context.fill();
+  function drawRadiation(state) {
+    const zone = RADIATION;
+    const gradient = ctx.createRadialGradient(zone.x, zone.y, 0, zone.x, zone.y, zone.radius);
+    gradient.addColorStop(0, 'rgba(229, 83, 75, 0.14)');
+    gradient.addColorStop(1, 'rgba(229, 83, 75, 0)');
+    ctx.fillStyle = gradient;
+    ctx.beginPath();
+    ctx.arc(zone.x, zone.y, zone.radius, 0, TWO_PI);
+    ctx.fill();
+    ctx.setLineDash([9, 8]);
+    ctx.strokeStyle = 'rgba(229, 83, 75, 0.6)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(zone.x, zone.y, zone.radius, 0, TWO_PI);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    label('RADIATION', zone.x, zone.y - zone.radius - 12, 12, PALETTE.danger, 'center', 700);
+  }
+
+  /** Home base and fuel depots: dashed docking ring, marker, name and service. */
+  function drawStations(state) {
+    // Home base — refuel and repair.
+    ctx.setLineDash([6, 7]);
+    ctx.strokeStyle = 'rgba(74, 222, 128, 0.55)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(HOME.x, HOME.y, HOME.radius + 50, 0, TWO_PI);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = PALETTE.good;
+    ctx.beginPath();
+    ctx.arc(HOME.x, HOME.y, 13, 0, TWO_PI);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(232, 236, 241, 0.75)';
+    ctx.fillRect(HOME.x - 26, HOME.y - 5, 14, 10);
+    ctx.fillRect(HOME.x + 12, HOME.y - 5, 14, 10);
+    label(HOME.name, HOME.x, HOME.y + HOME.radius + 50 + 16, 14, PALETTE.text, 'center', 600);
+    label('REFUEL · REPAIR', HOME.x, HOME.y + HOME.radius + 50 + 34, 11, PALETTE.muted, 'center', 600);
+
+    for (const depot of DEPOTS) {
+      ctx.setLineDash([6, 7]);
+      ctx.strokeStyle = 'rgba(242, 201, 76, 0.5)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(depot.x, depot.y, depot.radius + 50, 0, TWO_PI);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = PALETTE.gold;
+      ctx.beginPath();
+      ctx.arc(depot.x, depot.y, 9, 0, TWO_PI);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(232, 236, 241, 0.75)';
+      ctx.fillRect(depot.x - 18, depot.y - 4, 10, 8);
+      ctx.fillRect(depot.x + 8, depot.y - 4, 10, 8);
+      label(depot.name, depot.x, depot.y + depot.radius + 50 + 16, 14, PALETTE.text, 'center', 600);
+      label('REFUEL', depot.x, depot.y + depot.radius + 50 + 34, 11, PALETTE.muted, 'center', 600);
+    }
+  }
+
+  /** The survey ring, body and label for one site, by its kind. */
+  function drawSite(state, site) {
+    if (!site.surveyed) {
+      ctx.setLineDash([7, 8]);
+      ctx.strokeStyle = site.dark;
+      ctx.globalAlpha = 0.65;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(site.x, site.y, site.radius + SURVEY.range, 0, TWO_PI);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      ctx.setLineDash([]);
+    }
+
+    if (site.kind === 'planet') {
+      ctx.fillStyle = site.color;
+      ctx.beginPath();
+      ctx.arc(site.x, site.y, site.radius, 0, TWO_PI);
+      ctx.fill();
+      ctx.fillStyle = site.dark;
+      ctx.beginPath();
+      ctx.arc(site.x - site.radius * 0.3, site.y - site.radius * 0.2, site.radius * 0.22, 0, TWO_PI);
+      ctx.arc(site.x + site.radius * 0.28, site.y + site.radius * 0.3, site.radius * 0.15, 0, TWO_PI);
+      ctx.arc(site.x + site.radius * 0.05, site.y - site.radius * 0.45, site.radius * 0.12, 0, TWO_PI);
+      ctx.fill();
+      if (site.radius >= 50) {
+        // Big planets wear a tilted ring.
+        ctx.save();
+        ctx.translate(site.x, site.y);
+        ctx.rotate(-0.35);
+        ctx.scale(1, 0.32);
+        ctx.strokeStyle = 'rgba(232, 236, 241, 0.55)';
+        ctx.lineWidth = 5;
+        ctx.beginPath();
+        ctx.arc(0, 0, site.radius * 1.45, 0, TWO_PI);
+        ctx.stroke();
+        ctx.restore();
       }
-      context.globalAlpha = 1;
-      if (site.name === 'Ember World') {
-        context.strokeStyle = 'rgba(232, 236, 241, 0.5)';
-        context.lineWidth = 5;
-        context.beginPath();
-        context.ellipse(x, y, r * 1.5, r * 0.36, -0.35, 0, Math.PI * 2);
-        context.stroke();
-      }
-      context.strokeStyle = 'rgba(255,255,255,0.18)';
-      context.lineWidth = 1.5;
-      context.beginPath();
-      context.arc(x, y, r, 0, Math.PI * 2);
-      context.stroke();
-    } else if (site.kind === 'station') {
-      context.fillStyle = site.dark;
-      context.fillRect(x - 26, y - 6, 52, 12);
-      context.fillStyle = site.color;
-      context.beginPath();
-      context.arc(x, y, 13, 0, Math.PI * 2);
-      context.fill();
-      context.strokeStyle = site.color;
-      context.lineWidth = 2;
-      context.beginPath();
-      context.moveTo(x, y - 13);
-      context.lineTo(x + 16, y - 30);
-      context.stroke();
-      context.fillStyle = (Math.floor(state.elapsed * 2) % 2 === 0) ? '#ff5d5d' : '#7a2020';
-      context.beginPath();
-      context.arc(x + 16, y - 30, 3, 0, Math.PI * 2);
-      context.fill();
-    } else if (site.kind === 'ruin') {
-      context.strokeStyle = site.color;
-      context.lineWidth = 2;
-      context.shadowColor = site.color;
-      context.shadowBlur = 18;
-      for (let i = 0; i < 3; i += 1) {
-        const ox = (i - 1) * 20;
-        context.beginPath();
-        context.moveTo(x + ox - 11, y + 16);
-        context.lineTo(x + ox, y - 26 - i * 6);
-        context.lineTo(x + ox + 11, y + 16);
-        context.closePath();
-        context.stroke();
-      }
-      context.shadowBlur = 0;
-    } else if (site.kind === 'comet') {
-      const tail = 70;
-      const grad = context.createLinearGradient(x, y, x - tail, y + tail * 0.4);
-      grad.addColorStop(0, 'rgba(125, 249, 255, 0.7)');
-      grad.addColorStop(1, 'rgba(125, 249, 255, 0)');
-      context.strokeStyle = grad;
-      context.lineWidth = 10;
-      context.beginPath();
-      context.moveTo(x, y);
-      context.lineTo(x - tail, y + tail * 0.4);
-      context.stroke();
-      context.fillStyle = '#eafcff';
-      context.beginPath();
-      context.arc(x, y, 10, 0, Math.PI * 2);
-      context.fill();
+    } else if (site.kind === 'moon') {
+      ctx.fillStyle = site.color;
+      ctx.beginPath();
+      ctx.arc(site.x, site.y, site.radius, 0, TWO_PI);
+      ctx.fill();
+      ctx.fillStyle = site.dark;
+      ctx.beginPath();
+      ctx.arc(site.x - site.radius * 0.3, site.y - site.radius * 0.15, site.radius * 0.2, 0, TWO_PI);
+      ctx.arc(site.x + site.radius * 0.25, site.y + site.radius * 0.25, site.radius * 0.14, 0, TWO_PI);
+      ctx.arc(site.x + site.radius * 0.1, site.y - site.radius * 0.5, site.radius * 0.11, 0, TWO_PI);
+      ctx.fill();
     } else if (site.kind === 'belt') {
-      context.strokeStyle = 'rgba(169, 124, 80, 0.55)';
-      context.setLineDash([8, 8]);
-      context.lineWidth = 2;
-      context.beginPath();
-      context.arc(x, y, r + 110, 0, Math.PI * 2);
-      context.stroke();
-      context.setLineDash([]);
-    } else if (site.kind === 'anomaly') {
-      const grad = context.createRadialGradient(x, y, 0, x, y, r + 26);
-      grad.addColorStop(0, 'rgba(45, 212, 191, 0.5)');
-      grad.addColorStop(0.6, 'rgba(167, 139, 250, 0.22)');
-      grad.addColorStop(1, 'rgba(45, 212, 191, 0)');
-      context.fillStyle = grad;
-      context.beginPath();
-      context.arc(x, y, r + 26, 0, Math.PI * 2);
-      context.fill();
-      context.strokeStyle = 'rgba(45, 212, 191, 0.8)';
-      context.lineWidth = 2;
-      const a0 = state.elapsed * 0.6;
-      context.beginPath();
-      context.arc(x, y, r * 0.6, a0, a0 + Math.PI * 1.2);
-      context.stroke();
-      context.beginPath();
-      context.arc(x, y, r * 0.85, a0 + Math.PI, a0 + Math.PI * 2.1);
-      context.stroke();
+      // A broken world: a faint disc and a scatter of rubble dots.
+      ctx.fillStyle = site.dark;
+      ctx.globalAlpha = 0.25;
+      ctx.beginPath();
+      ctx.arc(site.x, site.y, site.radius, 0, TWO_PI);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = site.color;
+      for (let i = 0; i < 8; i += 1) {
+        const angle = (i / 8) * TWO_PI + site.x * 0.01;
+        const r = site.radius * (0.3 + 0.6 * ((i * 37) % 10) / 10);
+        ctx.beginPath();
+        ctx.arc(site.x + Math.cos(angle) * r, site.y + Math.sin(angle) * r, 4 + (i % 3) * 2, 0, TWO_PI);
+        ctx.fill();
+      }
+    } else if (site.kind === 'station') {
+      ctx.fillStyle = site.color;
+      ctx.beginPath();
+      ctx.arc(site.x, site.y, 13, 0, TWO_PI);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(232, 236, 241, 0.8)';
+      ctx.fillRect(site.x - 34, site.y - 6, 22, 12);
+      ctx.fillRect(site.x + 12, site.y - 6, 22, 12);
+      ctx.strokeStyle = site.color;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(site.x, site.y - 13);
+      ctx.lineTo(site.x, site.y - 28);
+      ctx.stroke();
+      ctx.fillStyle = site.color;
+      ctx.beginPath();
+      ctx.arc(site.x, site.y - 30, 4, 0, TWO_PI);
+      ctx.fill();
+    } else if (site.kind === 'ruin') {
+      // Crystalline peaks, older than any chart.
+      ctx.fillStyle = site.color;
+      ctx.strokeStyle = site.dark;
+      ctx.lineWidth = 2;
+      const peaks = [
+        { dx: -26, h: 44, w: 22 },
+        { dx: 0, h: 62, w: 26 },
+        { dx: 26, h: 38, w: 20 },
+      ];
+      for (const peak of peaks) {
+        ctx.beginPath();
+        ctx.moveTo(site.x + peak.dx - peak.w / 2, site.y + site.radius * 0.6);
+        ctx.lineTo(site.x + peak.dx, site.y + site.radius * 0.6 - peak.h);
+        ctx.lineTo(site.x + peak.dx + peak.w / 2, site.y + site.radius * 0.6);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+    } else if (site.kind === 'comet') {
+      // A bright head with a fading tail trailing behind it.
+      const tail = ctx.createLinearGradient(
+        site.x, site.y, site.x - 70, site.y - 28,
+      );
+      tail.addColorStop(0, site.color);
+      tail.addColorStop(1, 'rgba(125, 249, 255, 0)');
+      ctx.strokeStyle = tail;
+      ctx.lineWidth = 10;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(site.x, site.y);
+      ctx.lineTo(site.x - 70, site.y - 28);
+      ctx.stroke();
+      ctx.fillStyle = site.color;
+      ctx.beginPath();
+      ctx.arc(site.x, site.y, site.radius * 0.8, 0, TWO_PI);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+      ctx.beginPath();
+      ctx.arc(site.x, site.y, site.radius * 0.4, 0, TWO_PI);
+      ctx.fill();
+    } else {
+      // Anomaly: the Aurora Veil — a glowing core wrapped in slow arcs.
+      const glow = ctx.createRadialGradient(
+        site.x, site.y, 0, site.x, site.y, site.radius * 1.4,
+      );
+      glow.addColorStop(0, 'rgba(45, 212, 191, 0.5)');
+      glow.addColorStop(1, 'rgba(45, 212, 191, 0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(site.x, site.y, site.radius * 1.4, 0, TWO_PI);
+      ctx.fill();
+      ctx.fillStyle = site.color;
+      ctx.beginPath();
+      ctx.arc(site.x, site.y, site.radius * 0.55, 0, TWO_PI);
+      ctx.fill();
+      ctx.strokeStyle = site.color;
+      ctx.lineWidth = 3;
+      const spin = state.elapsed * 0.5;
+      ctx.beginPath();
+      ctx.arc(site.x, site.y, site.radius * 0.85, spin, spin + 4.4);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(site.x, site.y, site.radius * 1.1, spin + Math.PI, spin + Math.PI + 3.6);
+      ctx.stroke();
     }
-    // Surveyed marker: a small gold check above the site.
-    if (site.surveyed) {
-      context.strokeStyle = PALETTE.gold;
-      context.lineWidth = 3;
-      context.beginPath();
-      context.moveTo(x - 8, y - r - 14);
-      context.lineTo(x - 2, y - r - 7);
-      context.lineTo(x + 9, y - r - 20);
-      context.stroke();
-    }
-    // Name label.
-    text(site.name, x, y + r + 20, 14, site.surveyed ? PALETTE.gold : PALETTE.text, 'center');
-    if (!site.surveyed) text(`◈ ${site.value} cr`, x, y + r + 38, 12, PALETTE.muted, 'center');
-  }
 
-  function drawBase(base, state, isHome) {
-    const x = base.x - camera.x;
-    const y = base.y - camera.y;
-    if (x < -120 || x > VIEW.width + 120 || y < -120 || y > VIEW.height + 120) return;
-    context.strokeStyle = isHome ? PALETTE.good : PALETTE.gold;
-    context.lineWidth = 2;
-    context.setLineDash([6, 6]);
-    context.beginPath();
-    context.arc(x, y, base.radius + 50, 0, Math.PI * 2);
-    context.stroke();
-    context.setLineDash([]);
-    context.fillStyle = isHome ? '#1d4d2b' : '#4d3d1d';
-    context.fillRect(x - 24, y - 7, 48, 14);
-    context.fillStyle = isHome ? PALETTE.good : PALETTE.gold;
-    context.beginPath();
-    context.arc(x, y, 12, 0, Math.PI * 2);
-    context.fill();
-    text(base.name, x, y + base.radius + 66, 14, PALETTE.text, 'center');
-    text(isHome ? 'REFUEL · REPAIR' : 'REFUEL', x, y + base.radius + 84, 11, PALETTE.muted, 'center');
+    // A survey in progress: a bright arc and a percentage above the site.
+    if (state.scanning === site) {
+      const fraction = clamp(site.progress / site.survey, 0, 1);
+      ctx.strokeStyle = '#7df9ff';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(site.x, site.y, site.radius + SURVEY.range * 0.55, -Math.PI / 2, -Math.PI / 2 + fraction * TWO_PI);
+      ctx.stroke();
+      label(
+        `SCANNING ${Math.round(fraction * 100)}%`,
+        site.x, site.y - site.radius - 32, 15, '#7df9ff', 'center', 700,
+      );
+    }
+
+    // Label: surveyed sites get a gold check and a gold name; the rest show
+    // their name and what a full survey pays.
+    if (site.surveyed) {
+      label('✓', site.x, site.y - site.radius - 12, 20, PALETTE.gold, 'center', 700);
+      label(site.name, site.x, site.y + site.radius + 16, 14, PALETTE.gold, 'center', 600);
+    } else {
+      label(site.name, site.x, site.y + site.radius + 16, 14, PALETTE.text, 'center', 600);
+      label(`◆ ${site.value} cr`, site.x, site.y + site.radius + 34, 12, PALETTE.muted, 'center', 400);
+    }
   }
 
   function drawRocks(state) {
-    context.fillStyle = '#8d94a3';
     for (const rock of state.rocks) {
-      const x = rock.x - camera.x;
-      const y = rock.y - camera.y;
-      if (x < -60 || x > VIEW.width + 60 || y < -60 || y > VIEW.height + 60) continue;
-      context.save();
-      context.translate(x, y);
-      context.rotate(rock.rot);
-      context.beginPath();
+      ctx.save();
+      ctx.translate(rock.x, rock.y);
+      ctx.rotate(rock.rot);
+      ctx.fillStyle = '#8b93a3';
+      ctx.strokeStyle = '#5d6572';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
       for (let i = 0; i < rock.verts.length; i += 1) {
-        const a = (i / rock.verts.length) * Math.PI * 2;
-        const rr = rock.radius * rock.verts[i];
-        if (i === 0) context.moveTo(Math.cos(a) * rr, Math.sin(a) * rr);
-        else context.lineTo(Math.cos(a) * rr, Math.sin(a) * rr);
+        const angle = (i / rock.verts.length) * TWO_PI;
+        const r = rock.radius * rock.verts[i];
+        if (i === 0) ctx.moveTo(Math.cos(angle) * r, Math.sin(angle) * r);
+        else ctx.lineTo(Math.cos(angle) * r, Math.sin(angle) * r);
       }
-      context.closePath();
-      context.fill();
-      context.strokeStyle = 'rgba(0,0,0,0.35)';
-      context.lineWidth = 1.5;
-      context.stroke();
-      context.restore();
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
     }
   }
 
-  function drawShip(state, ui) {
+  function drawShip(state, thrusting) {
     const ship = state.ship;
-    const x = ship.x - camera.x;
-    const y = ship.y - camera.y;
-    // Autopilot path.
-    if (ui.autoTarget) {
-      context.strokeStyle = 'rgba(125, 249, 255, 0.45)';
-      context.setLineDash([5, 7]);
-      context.lineWidth = 1.5;
-      context.beginPath();
-      context.moveTo(x, y);
-      context.lineTo(ui.autoTarget.x - camera.x, ui.autoTarget.y - camera.y);
-      context.stroke();
-      context.setLineDash([]);
-      context.strokeStyle = PALETTE.ship;
-      context.beginPath();
-      context.arc(ui.autoTarget.x - camera.x, ui.autoTarget.y - camera.y, 10, 0, Math.PI * 2);
-      context.stroke();
+    // A fresh hit makes the ship blink while it is invulnerable.
+    if (ship.invulnerable > 0 && Math.floor(state.elapsed * 10) % 2 === 0) return;
+    ctx.save();
+    ctx.translate(ship.x, ship.y);
+    ctx.rotate(ship.angle);
+    if (thrusting && state.fuel > 0) {
+      const flicker = 20 + 6 * Math.sin(state.elapsed * 40);
+      ctx.fillStyle = '#f59e0b';
+      ctx.beginPath();
+      ctx.moveTo(-10, 5);
+      ctx.lineTo(-10, -5);
+      ctx.lineTo(-10 - flicker, 0);
+      ctx.closePath();
+      ctx.fill();
     }
-    const blink = ship.invulnerable > 0 && Math.floor(ship.invulnerable * 10) % 2 === 0;
-    if (blink) return;
-    context.save();
-    context.translate(x, y);
-    context.rotate(ship.angle);
-    // Engine flame while thrusting.
-    if (ui.thrusting) {
-      const flick = 14 + Math.sin(state.elapsed * 40) * 6;
-      const grad = context.createLinearGradient(-12, 0, -12 - flick, 0);
-      grad.addColorStop(0, 'rgba(255, 190, 80, 0.95)');
-      grad.addColorStop(1, 'rgba(255, 80, 40, 0)');
-      context.fillStyle = grad;
-      context.beginPath();
-      context.moveTo(-12, -6);
-      context.lineTo(-12 - flick, 0);
-      context.lineTo(-12, 6);
-      context.closePath();
-      context.fill();
-    }
-    context.fillStyle = PALETTE.ship;
-    context.beginPath();
-    context.moveTo(18, 0);
-    context.lineTo(-12, -11);
-    context.lineTo(-6, 0);
-    context.lineTo(-12, 11);
-    context.closePath();
-    context.fill();
-    context.fillStyle = '#0b2530';
-    context.beginPath();
-    context.arc(4, 0, 4, 0, Math.PI * 2);
-    context.fill();
-    context.restore();
-    // Radiation warning glow at the screen edge.
-    if (state.inRadiation) {
-      context.strokeStyle = `rgba(229, 83, 75, ${0.35 + 0.2 * Math.sin(state.elapsed * 6)})`;
-      context.lineWidth = 6;
-      context.strokeRect(3, 3, VIEW.width - 6, VIEW.height - 6);
-    }
+    ctx.fillStyle = PALETTE.ship;
+    ctx.strokeStyle = PALETTE.shipDark;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(17, 0);
+    ctx.lineTo(-11, 10);
+    ctx.lineTo(-5, 0);
+    ctx.lineTo(-11, -10);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
   }
 
-  function drawSurvey(state) {
-    const site = state.scanning;
-    if (!site) return;
-    const x = site.x - camera.x;
-    const y = site.y - camera.y;
-    const frac = site.progress / site.survey;
-    context.strokeStyle = 'rgba(125, 249, 255, 0.25)';
-    context.lineWidth = 5;
-    context.beginPath();
-    context.arc(x, y, site.radius + 34, 0, Math.PI * 2);
-    context.stroke();
-    context.strokeStyle = PALETTE.ship;
-    context.lineWidth = 5;
-    context.beginPath();
-    context.arc(x, y, site.radius + 34, -Math.PI / 2, -Math.PI / 2 + frac * Math.PI * 2);
-    context.stroke();
-    text(`SCANNING ${Math.floor(frac * 100)}%`, x, y - site.radius - 48, 15, PALETTE.ship, 'center');
+  /** The autopilot destination marker, when the player clicked somewhere. */
+  function drawTarget(autoTarget) {
+    if (!autoTarget) return;
+    ctx.setLineDash([5, 5]);
+    ctx.strokeStyle = 'rgba(125, 249, 255, 0.8)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(autoTarget.x, autoTarget.y, 14, 0, TWO_PI);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.moveTo(autoTarget.x - 20, autoTarget.y);
+    ctx.lineTo(autoTarget.x + 20, autoTarget.y);
+    ctx.moveTo(autoTarget.x, autoTarget.y - 20);
+    ctx.lineTo(autoTarget.x, autoTarget.y + 20);
+    ctx.stroke();
   }
 
-  function drawHud(state, ui) {
-    context.textBaseline = 'top';
-    bar(20, 18, 220, 20, state.fuel / FUEL.max, state.fuel < FUEL.low ? PALETTE.hullLow : PALETTE.fuel, `FUEL ${Math.ceil(state.fuel)}`);
-    bar(20, 46, 220, 20, state.hull / HULL.max, state.hull < 30 ? PALETTE.hullLow : PALETTE.hull, `HULL ${Math.ceil(state.hull)}`);
-    text(creditsLabel(Math.floor(state.credits)), VIEW.width / 2, 20, 26, PALETTE.gold, 'center');
-    text(sitesLabel(state.surveyed), VIEW.width / 2, 48, 16, PALETTE.muted, 'center');
-    const secs = Math.max(0, Math.ceil(state.timeLeft));
-    const mm = String(Math.floor(secs / 60));
-    const ss = String(secs % 60).padStart(2, '0');
-    text(`${mm}:${ss}`, VIEW.width - 20, 20, 28, secs <= 60 ? PALETTE.danger : PALETTE.text, 'right');
-    text('EXPEDITION', VIEW.width - 20, 50, 12, PALETTE.muted, 'right');
-    if (state.docked) {
-      text(state.docked === 'home' ? 'DOCKED — REFUELLING · REPAIRING' : `DOCKED AT ${state.docked.toUpperCase()} — REFUELLING`, VIEW.width / 2, 76, 14, PALETTE.good, 'center');
+  // --- screen-space chrome ---------------------------------------------------
+
+  function drawHud(state, muted) {
+    bar(BAR_X, 16, state.fuel / FUEL.max, PALETTE.fuel, `FUEL ${Math.ceil(state.fuel)}`);
+    const hullFill = state.hull <= 30 ? PALETTE.hullLow : PALETTE.hull;
+    bar(BAR_X, 44, state.hull / HULL.max, hullFill, `HULL ${Math.ceil(state.hull)}`);
+    if (muted) label('MUTED', BAR_X, 78, 12, PALETTE.muted, 'left', 600);
+
+    label(`◆ ${Math.floor(state.credits)}`, VIEW.width / 2, 30, 28, PALETTE.gold, 'center', 700);
+    label(`Sites ${state.surveyed}`, VIEW.width / 2, 60, 15, PALETTE.muted, 'center', 400);
+
+    const timeColor = state.timeLeft <= 60 ? PALETTE.danger : PALETTE.text;
+    label(formatTime(state.timeLeft), VIEW.width - 16, 30, 28, timeColor, 'right', 700);
+    label('EXPEDITION', VIEW.width - 16, 60, 11, PALETTE.muted, 'right', 600);
+
+    // One status line under the credits: docked, low fuel, or out of fuel.
+    let status = '';
+    let statusColor = PALETTE.good;
+    if (state.docked === 'home') {
+      status = 'DOCKED — REFUELLING, REPAIRING';
+    } else if (state.docked) {
+      status = 'DOCKED — REFUELLING';
+    } else if (state.fuel <= 0) {
+      status = 'OUT OF FUEL — RESCUE INCOMING';
+      statusColor = PALETTE.danger;
+    } else if (state.fuel < FUEL.low) {
+      status = 'LOW FUEL — DOCK TO REFUEL';
+      statusColor = PALETTE.danger;
     }
-    if (state.fuel <= 0 && !state.docked && !state.over) {
-      const left = Math.max(0, 4 - state.rescueTimer);
-      text(`OUT OF FUEL — rescue in ${Math.ceil(left)}s (-30 cr)`, VIEW.width / 2, 76, 15, PALETTE.danger, 'center');
+    if (status) {
+      const blink = statusColor === PALETTE.danger
+        ? 0.55 + 0.45 * Math.sin(state.elapsed * 6)
+        : 1;
+      ctx.globalAlpha = blink;
+      label(status, VIEW.width / 2, 92, 14, statusColor, 'center', 700);
+      ctx.globalAlpha = 1;
     }
-    if (ui.muted) text('MUTED (M)', VIEW.width - 20, VIEW.height - 24, 12, PALETTE.dim, 'right');
+
+    drawLog(state);
+    drawMinimap(state);
   }
 
   function drawLog(state) {
-    const x = 20;
-    const width = 430;
-    const lineH = 20;
-    const height = 12 + state.log.length * lineH + 10;
-    const y = VIEW.height - height - 16;
-    context.fillStyle = 'rgba(4, 8, 18, 0.55)';
-    context.fillRect(x, y, width, height);
-    context.strokeStyle = 'rgba(255,255,255,0.08)';
-    context.strokeRect(x + 0.5, y + 0.5, width, height);
-    text('SHIP LOG', x + 12, y + 12, 11, PALETTE.dim, 'left', 'top');
-    for (let i = 0; i < state.log.length; i += 1) {
-      const entry = state.log[i];
-      const color = entry.kind === 'good' ? PALETTE.good : entry.kind === 'bad' ? PALETTE.danger : entry.kind === 'warn' ? PALETTE.gold : PALETTE.muted;
-      text(entry.text.length > 62 ? entry.text.slice(0, 62) + '…' : entry.text, x + 12, y + 30 + i * lineH, 13, color, 'left', 'top');
-    }
+    panel(LOG_X, LOG_Y, LOG_WIDTH, LOG_HEIGHT);
+    label('SHIP LOG', LOG_X + 10, LOG_Y + 14, 11, PALETTE.muted, 'left', 700);
+    const colors = {
+      good: PALETTE.good,
+      warn: PALETTE.gold,
+      bad: PALETTE.danger,
+      info: PALETTE.muted,
+    };
+    state.log.forEach((entry, i) => {
+      label(
+        truncate(entry.text, LOG_WIDTH - 20),
+        LOG_X + 10, LOG_Y + 34 + i * 17, 13,
+        colors[entry.kind] || PALETTE.muted, 'left', 400,
+      );
+    });
   }
 
   function drawMinimap(state) {
-    const sx = MINIMAP.width / WORLD.width;
-    const sy = MINIMAP.height / WORLD.height;
-    context.fillStyle = 'rgba(4, 8, 18, 0.7)';
-    context.fillRect(MINIMAP.x, MINIMAP.y, MINIMAP.width, MINIMAP.height);
-    context.strokeStyle = 'rgba(255,255,255,0.2)';
-    context.strokeRect(MINIMAP.x + 0.5, MINIMAP.y + 0.5, MINIMAP.width, MINIMAP.height);
-    context.strokeStyle = 'rgba(229, 83, 75, 0.5)';
-    context.beginPath();
-    context.arc(MINIMAP.x + RADIATION.x * sx, MINIMAP.y + RADIATION.y * sy, RADIATION.radius * sx, 0, Math.PI * 2);
-    context.stroke();
-    context.fillStyle = PALETTE.good;
-    context.fillRect(MINIMAP.x + HOME.x * sx - 3, MINIMAP.y + HOME.y * sy - 3, 6, 6);
-    for (const depot of DEPOTS) {
-      context.fillStyle = PALETTE.gold;
-      context.fillRect(MINIMAP.x + depot.x * sx - 2, MINIMAP.y + depot.y * sy - 2, 4, 4);
-    }
+    const mapX = VIEW.width - MAP_WIDTH - 16;
+    const mapY = VIEW.height - MAP_HEIGHT - 16;
+    label('SECTOR MAP', mapX, mapY - 10, 11, PALETTE.muted, 'left', 700);
+    panel(mapX, mapY, MAP_WIDTH, MAP_HEIGHT);
+    const sx = MAP_WIDTH / WORLD.width;
+    const sy = MAP_HEIGHT / WORLD.height;
+    const px = (x) => mapX + x * sx;
+    const py = (y) => mapY + y * sy;
+
+    ctx.strokeStyle = 'rgba(229, 83, 75, 0.6)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(px(RADIATION.x), py(RADIATION.y), RADIATION.radius * sx, 0, TWO_PI);
+    ctx.stroke();
+
     for (const site of state.sites) {
-      context.fillStyle = site.surveyed ? PALETTE.gold : site.color;
-      context.beginPath();
-      context.arc(MINIMAP.x + site.x * sx, MINIMAP.y + site.y * sy, site.surveyed ? 2.5 : 3.5, 0, Math.PI * 2);
-      context.fill();
-      if (site.surveyed) {
-        context.strokeStyle = PALETTE.gold;
-        context.beginPath();
-        context.arc(MINIMAP.x + site.x * sx, MINIMAP.y + site.y * sy, 5.5, 0, Math.PI * 2);
-        context.stroke();
-      }
+      ctx.fillStyle = site.surveyed ? PALETTE.gold : site.color;
+      ctx.beginPath();
+      ctx.arc(px(site.x), py(site.y), site.surveyed ? 4 : 3, 0, TWO_PI);
+      ctx.fill();
     }
-    const px = MINIMAP.x + state.ship.x * sx;
-    const py = MINIMAP.y + state.ship.y * sy;
-    context.fillStyle = '#ffffff';
-    context.beginPath();
-    context.moveTo(px, py - 5);
-    context.lineTo(px - 4, py + 4);
-    context.lineTo(px + 4, py + 4);
-    context.closePath();
-    context.fill();
-    text('SECTOR MAP', MINIMAP.x, MINIMAP.y - 16, 11, PALETTE.dim, 'left');
+    ctx.fillStyle = PALETTE.good;
+    ctx.fillRect(px(HOME.x) - 3, py(HOME.y) - 3, 6, 6);
+    ctx.fillStyle = PALETTE.gold;
+    for (const depot of DEPOTS) ctx.fillRect(px(depot.x) - 2, py(depot.y) - 2, 4, 4);
+
+    // The ship, as a white triangle pointing along its heading.
+    ctx.save();
+    ctx.translate(px(state.ship.x), py(state.ship.y));
+    ctx.rotate(state.ship.angle);
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.moveTo(6, 0);
+    ctx.lineTo(-4, 4);
+    ctx.lineTo(-4, -4);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
   }
 
-  function drawPanel(title, lines, prompt) {
-    const width = 660;
-    const lineH = 30;
-    const height = 120 + lines.length * lineH + 64;
-    const x = (VIEW.width - width) / 2;
-    const y = (VIEW.height - height) / 2;
-    context.fillStyle = PALETTE.panel;
-    context.fillRect(x, y, width, height);
-    context.strokeStyle = PALETTE.panelEdge;
-    context.lineWidth = 1.5;
-    context.strokeRect(x + 0.5, y + 0.5, width, height);
-    context.textBaseline = 'alphabetic';
-    text(title, VIEW.width / 2, y + 72, 44, PALETTE.text, 'center');
-    for (let i = 0; i < lines.length; i += 1) {
-      text(lines[i], VIEW.width / 2, y + 122 + i * lineH, 19, PALETTE.muted, 'center');
-    }
-    text(prompt, VIEW.width / 2, y + height - 34, 22, PALETTE.gold, 'center');
+  // --- screens ---------------------------------------------------------------
+
+  function drawTitle(best) {
+    ctx.fillStyle = 'rgba(4, 6, 13, 0.35)';
+    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+    const x = 310;
+    const y = 200;
+    panel(x, y, 660, 340);
+    label('KESTREL REACH', VIEW.width / 2, y + 68, 46, PALETTE.text, 'center', 700);
+    const lines = [
+      'Chart the unmapped Kestrel Reach before the window closes.',
+      'Fly with WASD / arrows, or click anywhere to autopilot there.',
+      'Hold close to a site to survey it. Fuel and hull cost credits.',
+      'Asteroids hurt. Radiation hurts more. The Veil pays best.',
+    ];
+    lines.forEach((line, i) => {
+      label(line, VIEW.width / 2, y + 128 + i * 28, 17, PALETTE.muted, 'center', 400);
+    });
+    label(`Best ${best}`, VIEW.width / 2, y + 252, 16, PALETTE.muted, 'center', 400);
+    label('Press Space or click to launch', VIEW.width / 2, y + 300, 22, PALETTE.gold, 'center', 600);
   }
 
-  function drawWorld(state, ui) {
-    // Camera follows the ship, clamped to the sector.
-    camera.x = Math.max(0, Math.min(WORLD.width - VIEW.width, state.ship.x - VIEW.width / 2));
-    camera.y = Math.max(0, Math.min(WORLD.height - VIEW.height, state.ship.y - VIEW.height / 2));
-    context.fillStyle = PALETTE.space;
-    context.fillRect(0, 0, VIEW.width, VIEW.height);
+  function drawPaused() {
+    ctx.fillStyle = 'rgba(4, 6, 13, 0.55)';
+    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+    panel(400, 270, 480, 180);
+    label('Paused', VIEW.width / 2, 330, 36, PALETTE.text, 'center', 700);
+    label('Press P or Space to resume', VIEW.width / 2, 386, 17, PALETTE.muted, 'center', 400);
+    label('M — mute', VIEW.width / 2, 416, 14, PALETTE.dim, 'center', 400);
+  }
+
+  function drawOver(state, best) {
+    ctx.fillStyle = 'rgba(4, 6, 13, 0.6)';
+    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+    const x = 310;
+    const y = 180;
+    panel(x, y, 660, 360);
+    label('Expedition Over', VIEW.width / 2, y + 56, 40, PALETTE.text, 'center', 700);
+    const reason = state.overReason === 'destroyed'
+      ? 'The Meridian was lost to the Reach.'
+      : state.overReason === 'stranded'
+        ? 'Stranded, out of fuel and credits.'
+        : 'The expedition window has closed.';
+    label(reason, VIEW.width / 2, y + 108, 17, PALETTE.muted, 'center', 400);
+    label(`Score ${state.score}`, VIEW.width / 2, y + 152, 24, PALETTE.gold, 'center', 700);
+    label(
+      `Sites charted ${state.surveyed} / 10  ·  Credits ${Math.floor(state.credits)}`,
+      VIEW.width / 2, y + 190, 17, PALETTE.text, 'center', 400,
+    );
+    label(`Rank: ${rankFor(state.score)}`, VIEW.width / 2, y + 222, 17, PALETTE.text, 'center', 400);
+    label(`Best ${best}`, VIEW.width / 2, y + 266, 16, PALETTE.muted, 'center', 400);
+    label('Press Space or click to fly again', VIEW.width / 2, y + 312, 20, PALETTE.gold, 'center', 600);
+  }
+
+  // --- entry point -----------------------------------------------------------
+
+  function draw(state, screen, best, opts) {
+    const options = opts || {};
+    ctx.fillStyle = PALETTE.backdrop;
+    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+
+    const camX = clamp(state.ship.x - VIEW.width / 2, 0, WORLD.width - VIEW.width);
+    const camY = clamp(state.ship.y - VIEW.height / 2, 0, WORLD.height - VIEW.height);
+    ctx.save();
+    ctx.translate(-camX, -camY);
     drawNebulae(state);
     drawStars(state);
-    // Radiation zone.
-    const rx = RADIATION.x - camera.x;
-    const ry = RADIATION.y - camera.y;
-    const pulse = 0.10 + 0.05 * Math.sin(state.elapsed * 2);
-    const rgrad = context.createRadialGradient(rx, ry, 0, rx, ry, RADIATION.radius);
-    rgrad.addColorStop(0, `rgba(229, 83, 75, ${pulse})`);
-    rgrad.addColorStop(1, 'rgba(229, 83, 75, 0)');
-    context.fillStyle = rgrad;
-    context.fillRect(rx - RADIATION.radius, ry - RADIATION.radius, RADIATION.radius * 2, RADIATION.radius * 2);
-    context.strokeStyle = 'rgba(229, 83, 75, 0.4)';
-    context.setLineDash([10, 8]);
-    context.beginPath();
-    context.arc(rx, ry, RADIATION.radius, 0, Math.PI * 2);
-    context.stroke();
-    context.setLineDash([]);
-    text('RADIATION', rx, ry - RADIATION.radius - 8, 12, 'rgba(229, 83, 75, 0.8)', 'center');
-    for (const site of state.sites) drawSiteBody(site, state);
-    for (const depot of DEPOTS) drawBase(depot, state, false);
-    drawBase(HOME, state, true);
+    drawRadiation(state);
+    drawStations(state);
+    for (const site of state.sites) drawSite(state, site);
     drawRocks(state);
-    drawShip(state, ui);
-    drawSurvey(state);
+    drawShip(state, options.thrusting);
+    drawTarget(options.autoTarget);
+    ctx.restore();
+
+    // A red frame while the ship is in the radiation zone or nearly wrecked.
+    if (state.inRadiation || state.hull <= 30) {
+      const pulse = 0.45 + 0.25 * Math.sin(state.elapsed * 6);
+      ctx.strokeStyle = `rgba(229, 83, 75, ${pulse.toFixed(2)})`;
+      ctx.lineWidth = 3;
+      ctx.strokeRect(2, 2, VIEW.width - 4, VIEW.height - 4);
+    }
+
+    if (screen !== SCREEN_TITLE) drawHud(state, options.muted);
+    if (screen === SCREEN_TITLE) drawTitle(best);
+    else if (screen === SCREEN_PAUSED) drawPaused();
+    else if (screen === SCREEN_OVER) drawOver(state, best);
   }
 
-  /** Paint one frame: the sector, then the HUD or a panel for the screen the game is on. */
-  function draw(state, screen, best, ui) {
-    context.setTransform(1, 0, 0, 1, 0, 0);
-    context.fillStyle = PALETTE.backdrop;
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    context.setTransform(view.scale, 0, 0, view.scale, view.x, view.y);
-    drawWorld(state, ui);
-    if (screen === SCREEN_TITLE) {
-      const lines = [
-        'Chart the unmapped Kestrel Reach before the window closes.',
-        'Fly with WASD / arrows, or click anywhere to autopilot there.',
-        'Hold close to a site to survey it. Fuel and hull cost credits.',
-        'Asteroids hurt. Radiation hurts more. The Veil pays best.',
-        '',
-        bestLabel(best),
-      ];
-      drawPanel('KESTREL REACH', lines, 'Press Space or click to launch');
-      return;
-    }
-    drawHud(state, ui);
-    drawLog(state);
-    drawMinimap(state);
-    if (screen === SCREEN_PAUSED) {
-      drawPanel('Paused', ['The Reach will wait for you.'], 'Press P to resume');
-    } else if (screen === SCREEN_OVER) {
-      const reason = state.overReason === 'destroyed'
-        ? 'Your ship was destroyed.'
-        : state.overReason === 'stranded'
-          ? 'Stranded, out of fuel and credits.'
-          : 'The expedition window has closed.';
-      const lines = [
-        reason,
-        scoreLabel(state.score),
-        `Sites charted ${state.surveyed} / ${state.sites.length}   ·   Credits ${Math.floor(state.credits)}`,
-        `Rank: ${rankFor(state.score)}`,
-        '',
-        bestLabel(best),
-      ];
-      drawPanel('Expedition Over', lines, 'Press Space or click to fly again');
-    }
-  }
-
-  resize();
-  window.addEventListener('resize', resize);
   return { draw };
 }

@@ -1,81 +1,137 @@
-// Small WebAudio sound effects, no files: a blip, a chime, a thud and a warning
-// beep, all synthesized. The audio context is created lazily on the first user
-// gesture (browsers block sound before one) and every call is guarded, so a
-// headless run or a muted tab simply stays silent instead of throwing.
+// Kestrel Reach — sound effects, built on the Web Audio API.
+//
+// The audio context is created lazily: browsers only allow sound after the
+// player has interacted with the page, so the first user gesture (starting the
+// game or clicking) unlocks it, and every effect before that is a silent no-op.
+// Mute is a plain flag the game loop reads back through the `muted` getter.
+
+/** How soon a scan tick may repeat, in seconds: surveying ticks every step. */
+const TICK_GAP = 0.12;
 
 export function createSound() {
-  let context = null;
+  let audio = null;
+  let master = null;
   let muted = false;
-  let lastTick = 0;
+  let lastTick = -10;
 
+  /** Create (or resume) the context; returns it, or null where audio is impossible. */
   function ensure() {
-    if (context) return context;
-    try {
-      const Ctor = window.AudioContext || window.webkitAudioContext;
-      if (!Ctor) return null;
-      context = new Ctor();
-    } catch {
-      context = null;
+    if (audio) {
+      if (audio.state === 'suspended') audio.resume().catch(() => {});
+      return audio;
     }
-    return context;
+    const Ctor = typeof window !== 'undefined'
+      ? (window.AudioContext || window.webkitAudioContext)
+      : undefined;
+    if (!Ctor) return null;
+    try {
+      audio = new Ctor();
+      // Every effect runs through one master gain, so muting also silences
+      // notes that are already playing instead of only blocking new ones.
+      master = audio.createGain();
+      master.gain.value = muted ? 0 : 1;
+      master.connect(audio.destination);
+    } catch {
+      return null;
+    }
+    return audio;
   }
 
-  function tone(freq, dur, type, gain, slideTo) {
+  /** One oscillator note with a quick fade in and out. */
+  function tone(freq, seconds, type, volume, delay, slideTo) {
     if (muted) return;
     const ctx = ensure();
-    if (!ctx || ctx.state === 'suspended') return;
-    try {
-      const osc = ctx.createOscillator();
-      const amp = ctx.createGain();
-      osc.type = type || 'sine';
-      osc.frequency.setValueAtTime(freq, ctx.currentTime);
-      if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, ctx.currentTime + dur);
-      amp.gain.setValueAtTime(gain || 0.08, ctx.currentTime);
-      amp.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + dur);
-      osc.connect(amp);
-      amp.connect(ctx.destination);
-      osc.start();
-      osc.stop(ctx.currentTime + dur);
-    } catch {
-      // Sound is decoration; never let it break the game.
-    }
+    if (!ctx) return;
+    const start = ctx.currentTime + (delay || 0);
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = type || 'sine';
+    osc.frequency.setValueAtTime(freq, start);
+    if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(1, slideTo), start + seconds);
+    gain.gain.setValueAtTime(0.0001, start);
+    gain.gain.exponentialRampToValueAtTime(volume, start + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.0001, start + seconds);
+    osc.connect(gain).connect(master || ctx.destination);
+    osc.start(start);
+    osc.stop(start + seconds + 0.05);
+  }
+
+  /** A burst of filtered noise, for impacts. */
+  function thud(seconds, volume) {
+    if (muted) return;
+    const ctx = ensure();
+    if (!ctx) return;
+    const length = Math.max(1, Math.floor(ctx.sampleRate * seconds));
+    const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < length; i += 1) data[i] = (Math.random() * 2 - 1) * (1 - i / length);
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = 420;
+    const gain = ctx.createGain();
+    gain.gain.value = volume;
+    source.connect(filter).connect(gain).connect(master || ctx.destination);
+    source.start();
   }
 
   return {
+    /** Whether effects are currently silenced. */
     get muted() {
       return muted;
     },
+
+    /** Call from a user gesture so the context is allowed to start. */
+    unlock() {
+      ensure();
+    },
+
+    /** Flip mute and report the new state, for the status line. */
     toggleMute() {
       muted = !muted;
+      if (master) master.gain.value = muted ? 0 : 1;
       return muted;
     },
-    /** Unlock audio on a user gesture (call from a click/key handler). */
-    unlock() {
-      const ctx = ensure();
-      if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
-    },
+
+    /** Short UI blip for starting or confirming. */
     click() {
-      tone(660, 0.06, 'triangle', 0.05);
+      tone(660, 0.07, 'sine', 0.12);
     },
-    /** Short tick while a scan is running (throttled to 4 a second). */
+
+    /**
+     * The quiet tick while a survey runs. `now` is seconds (the loop passes
+     * performance.now() / 1000); ticks closer together than TICK_GAP are dropped.
+     */
     scanTick(now) {
-      if (now - lastTick < 0.25) return;
+      if (now - lastTick < TICK_GAP) return;
       lastTick = now;
-      tone(880, 0.05, 'sine', 0.035);
+      tone(920, 0.05, 'square', 0.045);
     },
+
+    /** Two rising notes when a site is charted. */
     surveyed() {
-      tone(523, 0.12, 'triangle', 0.09);
-      setTimeout(() => tone(784, 0.18, 'triangle', 0.09), 90);
+      tone(523, 0.12, 'sine', 0.14);
+      tone(784, 0.2, 'sine', 0.14, 0.09);
     },
+
+    /** A dull impact for an asteroid strike. */
     hit() {
-      tone(140, 0.25, 'sawtooth', 0.12, 55);
+      thud(0.18, 0.28);
+      tone(95, 0.2, 'sawtooth', 0.18, 0, 55);
     },
+
+    /** A rising three-note figure for the rescue tug. */
     rescue() {
-      tone(392, 0.2, 'triangle', 0.08, 196);
+      tone(392, 0.12, 'sine', 0.14);
+      tone(523, 0.12, 'sine', 0.14, 0.1);
+      tone(659, 0.22, 'sine', 0.14, 0.2);
     },
+
+    /** A low two-tone alert for low fuel. */
     warn() {
-      tone(440, 0.12, 'square', 0.05);
-      setTimeout(() => tone(440, 0.12, 'square', 0.05), 160);
+      tone(220, 0.16, 'square', 0.09);
+      tone(220, 0.16, 'square', 0.09, 0.22);
     },
   };
 }
